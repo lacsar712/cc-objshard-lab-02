@@ -6,6 +6,7 @@ from typing import Any
 
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services import shard_ledger
 
 _NUM = ('part_size', 'declared_parts')
 
@@ -84,11 +85,19 @@ def summarize() -> dict[str, Any]:
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+    try:
+        ledger = shard_ledger.overview()
+    except Exception:
+        ledger = {}
     return {
         "title": "分片会话",
         "table": "shard_session",
         "total": len(rows),
         "by_status": by_status,
+        "gate_states": ledger.get("state_counts", {}),
+        "gate_consistent": ledger.get("consistent", True),
+        "completed_objects": ledger.get("completed_objects", 0),
+        "shadow_merge_rows": ledger.get("shadow_merge_rows", 0),
     }
 
 

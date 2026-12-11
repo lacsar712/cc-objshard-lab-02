@@ -20,6 +20,10 @@ def boot() -> None:
     ensure_users()
     ensure_db()
     seed_data()
+    # 启动即做一次跨页对账：清理任何残留的提前合并编号、隔离缺片影子合并记录。
+    from services import shard_ledger
+
+    shard_ledger.reconcile_sweep(actor="boot-gate")
 
 
 def json_bytes(data, status: int = 200):
@@ -129,13 +133,32 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError:
             return _finish(json_bytes({"error": "未登录"}, 401))
         return _finish(json_bytes(gate.run_probe(body or {})))
-
-    if path.startswith("/api/shard/") and method == "POST":
+    if method == "GET" and path in ("/api/sessions/attachment", "/api/gate/session"):
         try:
             require_login(req)
         except PermissionError:
             return _finish(json_bytes({"error": "未登录"}, 401))
-        from services import shard_core
+        ref = req.query.get("session_no") or req.query.get("ref") or ""
+        return _finish(json_bytes(gate.session_attachment(ref)))
+    if method == "GET" and path == "/api/gate/overview":
+        try:
+            require_login(req)
+        except PermissionError:
+            return _finish(json_bytes({"error": "未登录"}, 401))
+        return _finish(json_bytes(gate.overview()))
+    if method == "POST" and path == "/api/gate/reconcile":
+        try:
+            require_write(req)
+        except PermissionError as exc:
+            return _finish(json_bytes({"error": str(exc)}, 403))
+        return _finish(json_bytes({"ok": True, "overview": gate.reconcile_all()}))
+
+    if path.startswith("/api/shard/") and method == "POST":
+        try:
+            user = require_login(req)
+        except PermissionError:
+            return _finish(json_bytes({"error": "未登录"}, 401))
+        from services import shard_core, shard_ledger
 
         payload = body or {}
         action = path.rsplit("/", 1)[-1]
@@ -155,18 +178,47 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                     is_last=shard_core._as_bool(payload.get("is_last")),
                     declared_size=declared,
                 )
-        elif action in {"etag", "merge", "probe"}:
+        elif action == "commit":
+            # 门闩持久化合并提交：仅写口账号；齐套才写主行，会话级互斥 + 幂等收敛。
+            try:
+                require_write(req)
+            except PermissionError as exc:
+                return _finish(json_bytes({"error": str(exc)}, 403))
+            try:
+                result = shard_ledger.commit_merge(payload, user.get("username") or "system")
+            except shard_ledger.GateRejected as exc:
+                return _finish(json_bytes(
+                    {
+                        "status": "失败",
+                        "error": str(exc),
+                        "reason": str(exc),
+                        "reasons": exc.reasons,
+                    },
+                    exc.http_status,
+                ))
+            return _finish(json_bytes(shard_core.public_dict(result)))
+        elif action == "merge":
+            # 带 session_no 的试算以落盘明细账为准（缺片/跳号整单拒绝）；
+            # 不带会话号时保留原有“请求体内分片”纯函数拼链试算。
+            if str(payload.get("session_no") or "").strip():
+                result = shard_ledger.merge_trial_from_ledger(payload)
+                merge_status_code = 400 if result.get("status") == "失败" else 200
+                return _finish(json_bytes(shard_core.public_dict(result), merge_status_code))
+            loaded = shard_core.load_parts(payload.get("parts") or [])
+            if loaded.get("status") != "成功":
+                result = loaded
+            else:
+                result = shard_core.complete_merge(loaded.get("parts") or [], str(payload.get("expect") or ""))
+        elif action in {"etag", "probe"}:
             loaded = shard_core.load_parts(payload.get("parts") or [])
             if action == "probe":
                 result = shard_core.probe_manifest(payload)
             elif loaded.get("status") != "成功":
                 result = loaded
-            elif action == "etag":
+            else:
                 result = shard_core.public_dict(
                     shard_core.verify_etag(loaded.get("parts") or [], str(payload.get("expect") or ""))
                 )
-            else:
-                result = shard_core.complete_merge(loaded.get("parts") or [], str(payload.get("expect") or ""))
         elif action == "lifecycle":
             result = shard_core.judge_lifecycle(
                 payload.get("abort_days"),

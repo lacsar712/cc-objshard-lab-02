@@ -6,6 +6,7 @@ from typing import Any
 
 from db import connect
 from services.shard_core import probe_manifest, session_decision
+from services import shard_ledger
 
 TABLES = [('buckets', 'bucket_book', '桶册登记'), ('sessions', 'shard_session', '分片会话'), ('parts', 'shard_part', '分片落盘'), ('etags', 'etag_chain', 'ETag链核验'), ('completes', 'merge_complete', '合并完成'), ('lifecycles', 'lifecycle_policy', '生命周期策略'), ('releases', 'outbound_sign', '出站签发')]
 BAD = ("缺口", "摘要不符", "尺寸越界", "已中止", "已过期")
@@ -32,12 +33,47 @@ def snapshot(ref: str = "") -> dict[str, Any]:
         checks.append({"title": key, "ok": ok, "detail": detail})
     from services.rules import rules_bundle
 
+    # 跨页对账：带会话引用时直接附权威裁决（含缺片原因、现行合并编号）。
+    session_detail = None
+    if ref:
+        try:
+            session_detail = shard_ledger.attachment(ref)
+        except Exception as exc:  # 对账异常不得拖垮快照
+            session_detail = {"found": False, "session_no": ref, "error": str(exc)}
+        if session_detail.get("found"):
+            checks.insert(0, {
+                "title": "session:" + str(ref),
+                "ok": not session_detail.get("blocked"),
+                "detail": f"现行态={session_detail.get('state')} · "
+                          + ("；".join(session_detail.get("reasons") or []) or "齐套可合并"),
+            })
+    try:
+        ledger = shard_ledger.overview()
+    except Exception:
+        ledger = {}
+
     return {
         "ref": ref,
         "pages": out,
         "rules": rules_bundle(),
+        "ledger": ledger,
+        "session": session_detail,
         "readiness": {"summary_zh": "分片完整性链齐套概览", "checks": checks},
     }
+
+
+def session_attachment(ref: str) -> dict[str, Any]:
+    """分片会话附页：缺片拒收/可合并/已合并唯一现行结局。"""
+    return shard_ledger.attachment(ref)
+
+
+def overview() -> dict[str, Any]:
+    return shard_ledger.overview()
+
+
+def reconcile_all() -> dict[str, Any]:
+    """全量对账自愈：清理残留合并编号、隔离影子合并记录。"""
+    return shard_ledger.reconcile_sweep()
 
 
 def _review_sessions() -> list[dict[str, Any]]:
@@ -109,6 +145,15 @@ def triage() -> dict[str, Any]:
         if bad:
             items.append({"kind": "链上异常", "ref": title, "text": f"有{bad}条异常状态"})
     items.extend(_review_sessions())
+    # 齐套门闩的权威缺片阻断项：三处页面共享同一裁决与原因。
+    for block in shard_ledger.block_items():
+        items.append({
+            "kind": "缺片阻断",
+            "ref": block["ref"],
+            "text": block["reason"],
+            "state": block["state"],
+            "missing_numbers": block.get("missing_numbers", []),
+        })
     from services.rules import all_rule_entries
 
     for entry in all_rule_entries():

@@ -115,6 +115,33 @@ th, td { border-bottom: 1px solid var(--line); padding: 8px; text-align: left; f
 }
 .chip.warn { background: #ffe4e6; color: #9f1239; }
 .chip.ok { background: #dcfce7; color: #166534; }
+/* 缺片门闩 · 会话附页对账面板 */
+.gate-card .card-head { flex-wrap: wrap; gap: 10px; }
+.gate-box { margin-top: 10px; }
+.gate-banner { border-radius: 14px; padding: 12px 14px; border: 1px solid var(--line); background: #f8fafc; }
+.gate-banner.blocked { background: #fff1f2; border-color: #fecdd3; }
+.gate-banner.ready { background: #f0fdf4; border-color: #bbf7d0; }
+.gate-banner.merged { background: #eef2ff; border-color: #c7d2fe; }
+.gate-banner-top { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.gate-state { font-size: 1.05rem; font-weight: 800; padding: 2px 12px; border-radius: 999px; }
+.gate-banner.blocked .gate-state { background: #9f1239; color: #fff; }
+.gate-banner.ready .gate-state { background: #166534; color: #fff; }
+.gate-banner.merged .gate-state { background: var(--indigo-d); color: #fff; }
+.gate-hint { color: #334155; font-size: .86rem; }
+.gate-stats { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 4px; }
+.gate-reasons { margin: 8px 0 4px; padding-left: 20px; color: #9f1239; font-size: .88rem; }
+.gate-reasons li { margin: 3px 0; }
+.gate-ok-line { margin: 8px 0; font-size: .88rem; color: #166534; }
+.gate-merge-no { margin: 8px 0; font-size: .9rem; }
+.gate-merge-id { color: var(--indigo-d); font-family: ui-monospace, Consolas, monospace; font-size: 1rem; }
+.gate-shadow { margin: 6px 0; padding: 8px 10px; border-radius: 10px; background: #fff7ed; color: #9a3412; font-size: .84rem; }
+.gate-ledger-wrap { margin: 8px 0; }
+.gate-ledger { margin-top: 6px; }
+.gate-ledger th, .gate-ledger td { padding: 6px 8px; font-size: .84rem; }
+.gate-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+.gate-commit { cursor: pointer; background: #166534; color: #fff; border: none; border-radius: 999px; padding: 9px 18px; font-weight: 700; }
+.gate-commit:disabled { opacity: .6; cursor: wait; }
+.gate-box.loading { opacity: .7; }
 @media (max-width: 720px) {
   .os-main { padding: 14px 10px 24px; }
   .os-top { justify-content: flex-start; }

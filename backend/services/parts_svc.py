@@ -6,6 +6,7 @@ from typing import Any
 
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services import shard_ledger
 
 _NUM = ('byte_len',)
 
@@ -41,21 +42,50 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or "system"
-    cols = ['part_no', 'session_no', 'byte_len', 'body_md5', 'status', 'note', 'actor', 'created_at', 'updated_at']
-    values = [data.get(col) for col in cols]
-    placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO shard_part (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
-    audit("shard_part", item_id, "create", "分片落盘写入", actor)
+
+    # 落盘写口门闩：会话须在册、序号不得越界/同号冲突；并发同片回放幂等。
+    with shard_ledger.write_lock():
+        gate = shard_ledger.guard_part_write(data)
+        if gate.get("existing") is not None:
+            return gate["existing"]
+        data["part_no"] = gate["part_no_norm"]
+
+        cols = ['part_no', 'session_no', 'byte_len', 'body_md5', 'status', 'note', 'actor', 'created_at', 'updated_at']
+        values = [data.get(col) for col in cols]
+        placeholders = ", ".join("?" for _ in cols)
+        item_id = None
+        try:
+            with connect() as conn:
+                cur = conn.execute(
+                    "INSERT INTO shard_part (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                    values,
+                )
+                conn.commit()
+                item_id = int(cur.lastrowid)
+        except Exception as exc:  # 唯一索引兜底跨连接并发
+            if "UNIQUE constraint failed" in str(exc):
+                existing = get_item_by_part(data["session_no"], data["part_no"])
+                if existing is not None:
+                    return existing
+                raise ValueError(f"分片序号并发冲突，提交已整单退回：{exc}") from exc
+            raise
+        # 落盘后立即跨页对账：齐套则进度页/附页同步转可合并，缺片维持拒收标记。
+        shard_ledger.after_part_landed(data["session_no"], actor=actor)
+
+    audit("shard_part", item_id, "create", "分片落盘写入（过门闩）", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
     return item
+
+
+def get_item_by_part(session_no: str, part_no: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM shard_part WHERE session_no=? AND part_no=? ORDER BY id DESC LIMIT 1",
+            (session_no, str(part_no)),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
@@ -72,6 +102,11 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
         )
         conn.commit()
     audit("shard_part", item_id, "status", str(old.get("status")) + " -> " + status, actor)
+    # 核对状态变化后立即重算所属会话的缺片门闩结局，保证跨页同步。
+    try:
+        shard_ledger.after_part_landed(str(old.get("session_no") or ""), actor=actor)
+    except Exception:
+        pass
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
@@ -84,11 +119,22 @@ def summarize() -> dict[str, Any]:
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+    try:
+        ledger = shard_ledger.overview()
+    except Exception:
+        ledger = {}
     return {
         "title": "分片落盘",
         "table": "shard_part",
         "total": len(rows),
         "by_status": by_status,
+        "declared_sessions": ledger.get("session_total"),
+        "verified_parts": sum(
+            1 for r in rows if str(r.get("status") or "") in shard_ledger.GOOD_PART_STATUSES
+        ),
+        "blocked_sessions": (ledger.get("state_counts") or {}).get(shard_ledger.STATE_BLOCKED),
+        "ready_sessions": (ledger.get("state_counts") or {}).get(shard_ledger.STATE_READY),
+        "merged_sessions": (ledger.get("state_counts") or {}).get(shard_ledger.STATE_MERGED),
     }
 
 

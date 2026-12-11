@@ -6,6 +6,7 @@ from typing import Any
 
 from db import audit, connect, now_iso
 from services.policy import validate_status
+from services import shard_ledger
 
 _NUM = ('merged_bytes',)
 
@@ -44,14 +45,29 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['merge_no', 'chain_no', 'object_etag', 'merged_bytes', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO merge_complete (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
-    audit("merge_complete", item_id, "create", "合并完成写入", actor)
+
+    # 拼接写口门闩：会话缺片/跳号/字节失配时整单退回，绝不落半截合并主行。
+    # 全局写锁把“判定→插入→回写附页”与落盘写口串行化，防并发互相覆盖。
+    gate_ctx = None
+    with shard_ledger.write_lock():
+        gate_ctx = shard_ledger.guard_merge_payload(data)
+        try:
+            with connect() as conn:
+                cur = conn.execute(
+                    "INSERT INTO merge_complete (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                    values,
+                )
+                conn.commit()
+                item_id = int(cur.lastrowid)
+        except Exception as exc:  # 唯一约束等并发冲突统一转成可展示的 400
+            if "UNIQUE constraint failed" in str(exc):
+                raise ValueError(f"合并号或合并主行唯一约束冲突，提交已整单退回：{exc}") from exc
+            raise
+        if gate_ctx and gate_ctx.get("session_no"):
+            shard_ledger.bind_merge_to_session(
+                gate_ctx["session_no"], str(data.get("merge_no") or ""), actor
+            )
+    audit("merge_complete", item_id, "create", "合并完成写入（过门闩）" if gate_ctx else "合并完成写入", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
@@ -84,11 +100,21 @@ def summarize() -> dict[str, Any]:
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+    try:
+        ledger = shard_ledger.overview()
+    except Exception:
+        ledger = {}
     return {
         "title": "合并完成",
         "table": "merge_complete",
         "total": len(rows),
         "by_status": by_status,
+        # 与落盘明细账对齐后的口径：有效完成对象数 / 影子合并记录数。
+        "completed_total": ledger.get("completed_objects", len(rows)),
+        "valid_total": ledger.get("valid_merge_rows", len(rows)),
+        "shadow_total": ledger.get("shadow_merge_rows", 0),
+        "orphan_total": ledger.get("orphan_merge_rows", 0),
+        "ledger_consistent": ledger.get("consistent", True),
     }
 
 

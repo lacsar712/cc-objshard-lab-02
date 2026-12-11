@@ -32,10 +32,10 @@ window.OS = {
   },
   chipForStatus(st) {
     const s = String(st || "");
-    if (["缺口", "摘要不符", "尺寸越界", "已中止", "已过期", "失败"].some((x) => s.indexOf(x) >= 0)) {
+    if (["缺口", "缺片", "摘要不符", "尺寸越界", "已中止", "已过期", "失败"].some((x) => s.indexOf(x) >= 0)) {
       return '<span class="chip warn">' + s + "</span>";
     }
-    if (["已签发", "已合并", "已核对", "已完成", "策略生效", "待出站"].some((x) => s.indexOf(x) >= 0)) {
+    if (["已签发", "已合并", "已核对", "已完成", "策略生效", "待出站", "可合并"].some((x) => s.indexOf(x) >= 0)) {
       return '<span class="chip ok">' + s + "</span>";
     }
     return '<span class="chip">' + s + "</span>";
@@ -45,6 +45,7 @@ window.OS = {
     let me = null;
     try { me = await this.get("/api/me"); } catch (_) { me = null; }
     if (!me || !me.user) { location.href = "/login"; return; }
+    this.me = me.user;
     const banner = document.getElementById("session-banner");
     if (banner) banner.textContent = me.user.username + " · " + me.user.role + (title ? " · " + title : "");
     if (me.user.role !== "dispatcher") {

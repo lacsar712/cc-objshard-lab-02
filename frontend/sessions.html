@@ -64,6 +64,16 @@
       <button type="button" id="btn-probe">跑完整性探测</button>
       <pre id="probe-out" class="mono"></pre>
     </section>
+    <section class="card gate-card">
+      <div class="card-head">
+        <h2>分片会话附页 · 缺片门闩对账</h2>
+        <div class="row">
+          <label>会话号<input id="gap-ref" value="SES-GAP" /></label>
+          <button type="button" id="gap-btn">跨页对账</button>
+        </div>
+      </div>
+      <div id="gap-box" class="gate-box muted">加载中…</div>
+    </section>
     <section class="card">
       <h2>阻断队列</h2>
       <div id="triage-hint" class="muted">加载中…</div>
@@ -71,5 +81,6 @@
   </div>
   <script src="/static/js/common.js"></script>
   <script src="/static/js/pages/sessions.js"></script>
+  <script src="/static/js/gap-gate.js"></script>
 </body>
 </html>

@@ -126,8 +126,9 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path())
+    conn = sqlite3.connect(db_path(), timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -135,12 +136,55 @@ def ensure_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
         conn.commit()
+    _run_migrations()
+
+
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _run_migrations() -> None:
+    """旧库平滑升级：会话附页合并编号列 + 明细账/合并号唯一索引。"""
+    with connect() as conn:
+        session_cols = _column_names(conn, "shard_session")
+        if session_cols and "merge_no" not in session_cols:
+            conn.execute("ALTER TABLE shard_session ADD COLUMN merge_no TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_shard_part_session_no "
+            "ON shard_part(session_no, part_no)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_merge_complete_merge_no "
+            "ON merge_complete(merge_no)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_etag_chain_session_no ON etag_chain(session_no)"
+        )
+        conn.commit()
 
 
 def audit(table: str, row_id: int, action: str, detail: str, actor: str) -> None:
-    with connect() as conn:
-        conn.execute(
-            "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
-            (table, row_id, action, detail, actor, now_iso()),
-        )
-        conn.commit()
+    """写审计日志。
+
+    审计是旁路记账，绝不能因为 SQLite 写锁竞争（并发写口 + fsync 抖动）
+    把已经过门闩的业务写接口打成 500；这里做有限重试，最终失败只落 stderr。
+    """
+    import time
+
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            with connect() as conn:
+                conn.execute(
+                    "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (table, row_id, action, detail, actor, now_iso()),
+                )
+                conn.commit()
+            return
+        except sqlite3.OperationalError as exc:  # database is locked / busy
+            last_exc = exc
+            time.sleep(0.25 * (attempt + 1))
+    import sys
+
+    print(f"[audit] 审计写入失败已忽略: {table}/{row_id} {action}: {last_exc}", file=sys.stderr)
